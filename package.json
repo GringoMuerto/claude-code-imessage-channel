@@ -6,11 +6,13 @@
   "main": "dist/channel.js",
   "scripts": {
     "build": "tsc",
-    "start": "npm install --no-summary && npx tsc && node dist/channel.js"
+    "start": "npm install --no-summary && npx tsc && node dist/channel.js",
+    "test": "tsc && node --test test/"
   },
   "dependencies": {
     "@linqapp/sdk": "^0.12.2",
-    "@modelcontextprotocol/sdk": "^1.12.1"
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.23.8"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

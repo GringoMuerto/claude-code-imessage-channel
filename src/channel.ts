@@ -22,6 +22,16 @@ import Linq from '@linqapp/sdk'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { z } from 'zod'
+import {
+  PendingRequests,
+  commandFromPreview,
+  formatComputerOnlyText,
+  formatRelayText,
+  isRelayable,
+  parseVerdict,
+  senderMayApprove,
+} from './relay.js'
 
 // --- Configuration ---
 
@@ -189,7 +199,11 @@ const mcp = new Server(
   { name: 'imessage', version: '0.2.0' },
   {
     capabilities: {
-      experimental: { 'claude/channel': {} },
+      experimental: {
+        'claude/channel': {},
+        // Scott's copy: opt in to permission relay (see src/relay.ts)
+        'claude/channel/permission': {},
+      },
       tools: {},
     },
     instructions: `You are connected to iMessage via Linq. Messages arrive as <channel source="imessage" sender="..." chat_id="...">.
@@ -462,6 +476,58 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   throw new Error(`unknown tool: ${name}`)
 })
 
+// --- Permission relay (Scott's copy; rules live in src/relay.ts) ---
+
+const pendingRequests = new PendingRequests()
+let lastApproverChatId = ''
+
+/** Text the one allowlisted number. With zero or several numbers, send nothing. */
+async function textApprover(text: string): Promise<boolean> {
+  const allowFrom = loadAccessConfig().allowFrom
+  if (allowFrom.length !== 1) {
+    console.error(`[imessage] relay: need exactly one allowed number, found ${allowFrom.length}; nothing sent`)
+    return false
+  }
+  try {
+    const message = { parts: [{ type: 'text' as const, value: text }] }
+    if (lastApproverChatId) {
+      await linq.chats.messages.send(lastApproverChatId, { message })
+    } else {
+      const data = await linq.chats.create({ to: [allowFrom[0]], from: config.fromPhone, message: message as any })
+      lastApproverChatId = data.chat?.id || ''
+    }
+    return true
+  } catch (e: any) {
+    console.error('[imessage] relay: failed to text approver:', e.message)
+    return false
+  }
+}
+
+const PermissionRequestSchema = z.object({
+  method: z.literal('notifications/claude/channel/permission_request'),
+  params: z.object({
+    request_id: z.string(),
+    tool_name: z.string(),
+    description: z.string(),
+    input_preview: z.string(),
+  }),
+})
+
+mcp.setNotificationHandler(PermissionRequestSchema, async ({ params }) => {
+  const { request_id, tool_name, description, input_preview } = params
+  if (isRelayable(tool_name, input_preview)) {
+    const command = commandFromPreview(input_preview) || ''
+    // Remember the id only if the text actually went out.
+    if (await textApprover(formatRelayText(request_id, description, command))) {
+      pendingRequests.add(request_id)
+      console.error(`[imessage] relay: request ${request_id} texted for approval`)
+    }
+  } else {
+    await textApprover(formatComputerOnlyText(tool_name, description))
+    console.error(`[imessage] relay: ${tool_name} request not on the relay list; computer only`)
+  }
+})
+
 // --- Connect to Claude Code ---
 
 await mcp.connect(new StdioServerTransport())
@@ -551,6 +617,33 @@ async function pollForMessages(): Promise<void> {
           } else {
             console.error(`[imessage] Dropped message from ${sender} (not in allowlist)`)
           }
+          continue
+        }
+
+        if (chatId) lastApproverChatId = chatId
+
+        // Permission verdict: "yes <id>" / "no <id>". Handled here and never
+        // passed to Claude as a chat message. It counts only when the message's
+        // own sender field is literally on the allowlist (no "open" policy, no
+        // fallback to the chat's other participant) and the id is one this
+        // server relayed and is still open.
+        const verdict = parseVerdict(messageText)
+        if (verdict) {
+          const explicitSender = (msg as any).from || (msg as any).from_handle?.handle || ''
+          let outcome = 'No open request with that code. Nothing changed.'
+          if (senderMayApprove(explicitSender, access.allowFrom) && pendingRequests.take(verdict.requestId)) {
+            await mcp.notification({
+              method: 'notifications/claude/channel/permission',
+              params: { request_id: verdict.requestId, behavior: verdict.behavior },
+            })
+            outcome = verdict.behavior === 'allow'
+              ? `OK, allowed ${verdict.requestId}.`
+              : `OK, refused ${verdict.requestId}.`
+            console.error(`[imessage] relay: ${verdict.behavior} for ${verdict.requestId}`)
+          }
+          try {
+            await linq.chats.messages.send(chatId, { message: { parts: [{ type: 'text', value: outcome }] } })
+          } catch (e: any) { console.error('[imessage] relay: failed to confirm verdict:', e.message) }
           continue
         }
 
@@ -655,6 +748,12 @@ const webhookServer = http.createServer(async (req, res) => {
     const messageId = data.message?.id || ''
 
     if (!messageText) { res.writeHead(200); res.end('ok'); return }
+    // The local listener is never a door for a permission verdict: anything
+    // on this Mac can post here with any sender. Drop it; do not forward it.
+    if (parseVerdict(messageText)) {
+      console.error('[imessage] relay: verdict-shaped text on the local listener dropped')
+      res.writeHead(200); res.end('ok'); return
+    }
     if (messageId) seenMessageIds.add(messageId)
 
     const access = loadAccessConfig()
