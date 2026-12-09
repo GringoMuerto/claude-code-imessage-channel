@@ -30,6 +30,8 @@ test('permission relay, end to end', async (t) => {
   const posts = []          // bodies of everything the add-on sends out
   let inbox = []            // messages the add-on will "fetch"
   let chatHandles = undefined
+  let groupChat = false
+  const sends = []          // { url, body } of everything the add-on sends out
   let n = 0
   const fake = http.createServer(async (req, res) => {
     const chunks = []
@@ -41,10 +43,11 @@ test('permission relay, end to end', async (t) => {
       return res.end(JSON.stringify({ messages: inbox }))
     }
     if (req.method === 'GET' && url.includes('/chats')) {
-      return res.end(JSON.stringify({ chats: [{ id: 'chat1', ...(chatHandles && { handles: chatHandles }) }] }))
+      return res.end(JSON.stringify({ chats: [{ id: groupChat ? 'group9' : 'chat1', ...(groupChat && { is_group: true }), ...(chatHandles && { handles: chatHandles }) }] }))
     }
     if (req.method === 'GET') return res.end(JSON.stringify({ contact_cards: [] }))
     posts.push(body)
+    sends.push({ url, body })
     res.end(JSON.stringify({ chat: { id: 'chat1' }, message: { id: `out${++n}` } }))
   })
   await new Promise((r) => fake.listen(0, '127.0.0.1', r))
@@ -185,6 +188,31 @@ test('permission relay, end to end', async (t) => {
     incoming('yes ghijk', SCOTT)
     await sleep(1200)
     assert.equal(verdicts().length, 2)
+  })
+
+  await t.test('the approval text never goes to a group chat or a looser-listed sender', async () => {
+    // A group chat that Scott is in passes the ordinary chat check; it must not
+    // become the place approval texts are sent.
+    chatHandles = [{ handle: SCOTT, is_me: false }, { handle: STRANGER, is_me: false }, { handle: '+15559990000', is_me: true }]
+    groupChat = true
+    incoming('hello from the group', SCOTT)
+    await sleep(1000)
+    groupChat = false
+    chatHandles = undefined
+    const sendsBefore = sends.length
+    await ask('defgh', 'Bash', { command: 'git push origin scott/test-branch' })
+    assert.ok(await waitFor(() => posts.some((p) => p.includes('yes defgh'))), log)
+    const where = sends.slice(sendsBefore).filter((x) => x.body.includes('yes defgh')).map((x) => x.url)
+    assert.equal(where.length, 1)
+    assert.ok(where[0].includes('chat1') && !where[0].includes('group9'), where[0])
+  })
+
+  await t.test('a browser page cannot use the local listener', async () => {
+    const before = chats().length
+    const r1 = await fetch(`http://127.0.0.1:${hookPort}`, { method: 'POST', headers: { origin: 'https://example.com' }, body: JSON.stringify({ text: 'hi', from: SCOTT }) })
+    assert.equal(r1.status, 403)
+    await sleep(300)
+    assert.equal(chats().length, before)
   })
 
   await t.test('an ordinary text still reaches Claude', async () => {

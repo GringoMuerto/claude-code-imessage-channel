@@ -620,7 +620,15 @@ async function pollForMessages(): Promise<void> {
           continue
         }
 
-        if (chatId) lastApproverChatId = chatId
+        // Remember a conversation as the approver's only when this message's own
+        // sender is the one number on the allowlist and the chat is one-to-one
+        // (Stevie, 2026-12-09). The ordinary chat check above is looser.
+        const ownSender = (msg as any).from || (msg as any).from_handle?.handle || ''
+        const handles = (chat as any).handles
+        const oneToOne = (chat as any).is_group !== true && (!Array.isArray(handles) || handles.length <= 2)
+        if (chatId && oneToOne && access.allowFrom.length === 1 && ownSender === access.allowFrom[0]) {
+          lastApproverChatId = chatId
+        }
 
         // Permission verdict: "yes <id>" / "no <id>". Handled here and never
         // passed to Claude as a chat message. It counts only when the message's
@@ -629,7 +637,7 @@ async function pollForMessages(): Promise<void> {
         // server relayed and is still open.
         const verdict = parseVerdict(messageText)
         if (verdict) {
-          const explicitSender = (msg as any).from || (msg as any).from_handle?.handle || ''
+          const explicitSender = ownSender
           let outcome = 'No open request with that code. Nothing changed.'
           if (senderMayApprove(explicitSender, access.allowFrom) && pendingRequests.take(verdict.requestId)) {
             await mcp.notification({
@@ -641,9 +649,11 @@ async function pollForMessages(): Promise<void> {
               : `OK, refused ${verdict.requestId}.`
             console.error(`[imessage] relay: ${verdict.behavior} for ${verdict.requestId}`)
           }
-          try {
-            await linq.chats.messages.send(chatId, { message: { parts: [{ type: 'text', value: outcome }] } })
-          } catch (e: any) { console.error('[imessage] relay: failed to confirm verdict:', e.message) }
+          if (chatId === lastApproverChatId) {
+            try {
+              await linq.chats.messages.send(chatId, { message: { parts: [{ type: 'text', value: outcome }] } })
+            } catch (e: any) { console.error('[imessage] relay: failed to confirm verdict:', e.message) }
+          }
           continue
         }
 
@@ -732,6 +742,17 @@ const webhookServer = http.createServer(async (req, res) => {
   if (req.method !== 'POST') {
     res.writeHead(405)
     res.end('Method not allowed')
+    return
+  }
+
+  // Scott's copy: a web page open in a browser on this Mac can reach this
+  // port. Browsers send an Origin header on such requests and cannot fake the
+  // Host header; refuse both cases (docs: channels-reference).
+  const host = String(req.headers.host || '')
+  if (req.headers.origin !== undefined ||
+      (host !== `127.0.0.1:${config.webhookPort}` && host !== `localhost:${config.webhookPort}`)) {
+    res.writeHead(403)
+    res.end('forbidden')
     return
   }
 
