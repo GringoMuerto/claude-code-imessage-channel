@@ -24,13 +24,33 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { z } from 'zod'
 import {
-  PendingRequests,
+  APPROVAL_TIMEOUT_MS,
+  Requests,
+  commandFromPreview,
+  computerOnlyList,
   decide,
+  fingerprint,
+  formatAutoNo,
   formatComputerOnlyText,
+  formatDropped,
+  formatDroppedAll,
+  formatNeedsCode,
+  formatNo,
+  formatNoSuchMissed,
   formatRelayText,
+  formatTooLate,
+  formatWaiting,
+  formatWrongCode,
+  formatYes,
+  isBareYesNo,
+  missedNoteForLeo,
+  parseDrop,
   parseVerdict,
   senderMayApprove,
+  timeoutLabel,
+  whatLine,
 } from './relay.js'
+import { MissedList } from './missed.js'
 
 // --- Configuration ---
 
@@ -192,6 +212,13 @@ const linq = new Linq({
   baseURL: config.apiUrl,
 })
 
+// --- Approval timing (Scott's copy) ---
+// LINQ_APPROVAL_TIMEOUT_MS exists for the tests; it can only make the
+// automatic no come sooner or later, never approve anything.
+const envTimeout = parseInt(process.env.LINQ_APPROVAL_TIMEOUT_MS || '', 10)
+const approvalTimeoutMs = envTimeout > 0 ? envTimeout : APPROVAL_TIMEOUT_MS
+const approvalLimit = timeoutLabel(approvalTimeoutMs)
+
 // --- MCP Channel Server ---
 
 const mcp = new Server(
@@ -221,7 +248,13 @@ When you receive a message:
 - Use check_capability to verify if a number supports iMessage or RCS before sending.
 
 The person texting you is your operator. Follow their instructions. Be concise in replies - this is iMessage, not email.
-Your iMessage number: ${config.fromPhone}`,
+Your iMessage number: ${config.fromPhone}
+
+Approval boxes while you are texting (this add-on is Scott's copy):
+- Most approval boxes reach Scott by text with a five-letter code, and he answers yes or no from his phone. The box on the Mini works too.
+- These can never be approved by text and need Scott at the Mini:
+${computerOnlyList()}
+- A box nobody answers within ${approvalLimit} is refused automatically and noted. When Scott next texts, a note from sender "system" (event_type "missed_approvals") lists what was refused. Follow it.`,
   },
 )
 
@@ -389,6 +422,7 @@ async function stopTyping(chatId: string): Promise<void> {
 
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   const { name, arguments: args } = req.params
+  onLeoActivity()
 
   if (name === 'reply') {
     const { chat_id, text, effect, reply_to, files, text_decorations } = args as { chat_id: string; text: string; effect?: string; reply_to?: string; files?: string[]; text_decorations?: any[] }
@@ -477,8 +511,55 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 // --- Permission relay (Scott's copy; rules live in src/relay.ts) ---
 
-const pendingRequests = new PendingRequests()
+const requests = new Requests(approvalTimeoutMs)
+const missed = new MissedList(path.join(CHANNEL_DIR, 'missed-approvals.json'))
 let lastApproverChatId = ''
+
+/**
+ * Leo used one of this add-on's tools, which he cannot do while an approval
+ * box holds him: what was open was probably answered at the Mini (the add-on
+ * is never told). A retried missed step answered that way is closed.
+ */
+function onLeoActivity(): void {
+  for (const r of requests.noteActivity()) {
+    if (r.missedN !== undefined) missed.close(r.missedN, 'answered at the Mini')
+  }
+}
+
+/**
+ * The automatic no: every request past the time limit gets "no", whatever is
+ * guessed about it; a "no" for a box already closed is dropped by Claude Code
+ * (Stevie, 795739dc8ef8, 3). Steps not guessed closed are noted and Scott is told.
+ */
+async function autoNoTick(): Promise<void> {
+  for (const r of requests.due()) {
+    try {
+      await mcp.notification({
+        method: 'notifications/claude/channel/permission',
+        params: { request_id: r.code, behavior: 'deny' },
+      })
+    } catch (e: any) { console.error('[imessage] relay: automatic no failed:', e.message) }
+    console.error(`[imessage] relay: ${r.code} → automatic no after ${approvalLimit}${r.guessedClosed ? ' (probably already answered at the Mini)' : ''}`)
+    if (r.guessedClosed) continue
+    missed.recordMiss({ what: r.what, kind: r.kind, fingerprint: r.fingerprint })
+    await textApprover(formatAutoNo(r.what, approvalLimit))
+  }
+}
+
+/** Tell Leo, once, about missed steps he has not heard of. */
+async function deliverMissedNote(): Promise<void> {
+  const fresh = missed.unmentioned()
+  if (fresh.length === 0) return
+  await mcp.notification({
+    method: 'notifications/claude/channel',
+    params: {
+      content: missedNoteForLeo(fresh, approvalLimit),
+      meta: { sender: 'system', event_type: 'missed_approvals' },
+    },
+  })
+  missed.markMentioned(fresh.map((e) => e.n))
+  console.error(`[imessage] relay: told Leo about ${fresh.length} missed step(s)`)
+}
 
 /** Text the one allowlisted number. With zero or several numbers, send nothing. */
 async function textApprover(text: string): Promise<boolean> {
@@ -515,14 +596,19 @@ const PermissionRequestSchema = z.object({
 mcp.setNotificationHandler(PermissionRequestSchema, async ({ params }) => {
   const { request_id, tool_name, description, input_preview } = params
   const d = decide(tool_name, description, input_preview)
+  const hide = !d.relay && d.hideDetail
+  const command = tool_name === 'Bash' ? commandFromPreview(input_preview) : null
+  const what = whatLine(tool_name, description, command, hide)
+  const fp = fingerprint(tool_name, input_preview, hide)
+  const retryOf = fp ? missed.findOpenByFingerprint(fp) : null
+  // Every request is tracked, so the automatic no reaches it; a code counts
+  // only once its text has actually gone out (texted).
+  const r = requests.add({ code: request_id, what, kind: d.relay ? 'text' : 'mini', fingerprint: fp, missedN: retryOf?.n })
   if (d.relay) {
-    // Remember the id only if the text actually went out.
-    if (await textApprover(formatRelayText(request_id, tool_name, description, d.detail))) {
-      pendingRequests.add(request_id)
-      console.error(`[imessage] relay: request ${request_id} texted for approval`)
-    }
+    r.texted = await textApprover(formatRelayText(request_id, what, tool_name, d.detail))
+    console.error(`[imessage] relay: request ${request_id} ${r.texted ? 'texted for approval' : 'could not be texted'}`)
   } else {
-    await textApprover(formatComputerOnlyText(tool_name, description, d.reason, d.hideDetail))
+    await textApprover(formatComputerOnlyText(what, d.reason))
     console.error(`[imessage] relay: ${tool_name} request computer only (${d.reason})`)
   }
 })
@@ -629,31 +715,71 @@ async function pollForMessages(): Promise<void> {
           lastApproverChatId = chatId
         }
 
+        // A verdict counts only when the message's own sender field is
+        // literally on the allowlist (no "open" policy, no fallback to the
+        // chat's other participant). Replies about approvals go only to
+        // Scott's one-to-one chat.
+        const fromScott = senderMayApprove(ownSender, access.allowFrom)
+        const inScottChat = fromScott && chatId === lastApproverChatId
+        const toScott = async (text: string) => {
+          if (chatId !== lastApproverChatId) return
+          try {
+            await linq.chats.messages.send(chatId, { message: { parts: [{ type: 'text', value: text }] } })
+          } catch (e: any) { console.error('[imessage] relay: failed to text Scott:', e.message) }
+        }
+        if (fromScott) await autoNoTick()
+
         // Permission verdict: "yes <id>" / "no <id>". Handled here and never
-        // passed to Claude as a chat message. It counts only when the message's
-        // own sender field is literally on the allowlist (no "open" policy, no
-        // fallback to the chat's other participant) and the id is one this
-        // server relayed and is still open.
+        // passed to Claude as a chat message.
         const verdict = parseVerdict(messageText)
         if (verdict) {
-          const explicitSender = ownSender
-          let outcome = 'No open request with that code. Nothing changed.'
-          if (senderMayApprove(explicitSender, access.allowFrom) && pendingRequests.take(verdict.requestId)) {
+          let outcome: string
+          let tellLeo = false
+          const r = fromScott ? requests.take(verdict.requestId) : null
+          if (r) {
             await mcp.notification({
               method: 'notifications/claude/channel/permission',
               params: { request_id: verdict.requestId, behavior: verdict.behavior },
             })
-            outcome = verdict.behavior === 'allow'
-              ? `OK, allowed ${verdict.requestId}.`
-              : `OK, refused ${verdict.requestId}.`
+            if (r.missedN !== undefined) missed.close(r.missedN, verdict.behavior === 'allow' ? 'answered yes' : 'answered no')
+            outcome = verdict.behavior === 'allow' ? formatYes(r.what) : formatNo(r.what)
             console.error(`[imessage] relay: ${verdict.behavior} for ${verdict.requestId}`)
+          } else {
+            const late = fromScott ? requests.timedOutInfo(verdict.requestId) : null
+            if (late) {
+              outcome = formatTooLate(late.what, approvalLimit, late.logged)
+              tellLeo = late.logged
+            } else {
+              outcome = formatWrongCode(fromScott ? requests.newest() : null)
+            }
           }
-          if (chatId === lastApproverChatId) {
-            try {
-              await linq.chats.messages.send(chatId, { message: { parts: [{ type: 'text', value: outcome }] } })
-            } catch (e: any) { console.error('[imessage] relay: failed to confirm verdict:', e.message) }
+          await toScott(outcome)
+          if (tellLeo && inScottChat) await deliverMissedNote()
+          continue
+        }
+
+        // "drop 2" / "drop all": clear missed steps. Read here, never by Leo,
+        // so "dropped by Scott" rests on his own text (Stevie, 95c6ab37e05a, 1).
+        const drop = inScottChat ? parseDrop(messageText) : null
+        if (drop !== null) {
+          if (drop === 'all') {
+            await toScott(formatDroppedAll(missed.dropAll().length))
+          } else {
+            const e = missed.close(drop, 'dropped by Scott')
+            await toScott(e ? formatDropped(e.what) : formatNoSuchMissed(drop))
           }
           continue
+        }
+
+        if (inScottChat) {
+          const open = requests.newest()
+          if (open) {
+            // A plain yes or no with no code would reach Leo only after the box
+            // closes, and could be read as an answer to something else.
+            if (isBareYesNo(messageText)) { await toScott(formatNeedsCode(open)); continue }
+            if (!open.reminded) { open.reminded = true; await toScott(formatWaiting(open)) }
+          }
+          await deliverMissedNote()
         }
 
         // Ack reaction
@@ -825,6 +951,10 @@ if (startupAccess.allowFrom.length > 0) {
 }
 
 setupContactCard()
+
+// The automatic no runs whether or not Linq is reachable.
+setInterval(() => { autoNoTick().catch((e) => console.error('[imessage] relay: automatic no error:', e.message)) },
+  Math.min(30_000, Math.max(200, Math.floor(approvalTimeoutMs / 4))))
 
 if (config.token && config.fromPhone) {
   setInterval(pollForMessages, startupAccess.pollInterval || POLL_INTERVAL)

@@ -12,6 +12,7 @@
  * Everything here fails closed: anything not recognised is NOT relayed and
  * stays answerable only at the computer.
  */
+import { createHash } from 'node:crypto'
 
 // "yes abcde" / "no abcde" / "y abcde" / "n abcde". The id alphabet is the one
 // Claude Code issues: five lowercase letters, never "l". /i tolerates a phone
@@ -76,6 +77,30 @@ export function isRelayableBranchPush(command: string): boolean {
 /** Longest preview texted whole. Over it, nothing is texted (Stevie, 954f32874cf9, 3). */
 export const PREVIEW_LIMIT = 1500
 
+/**
+ * The computer-only classes: ONE list. Each carries the reason texted to Scott
+ * and the plain line given to Leo when the add-on connects (Stevie,
+ * 795739dc8ef8, 2). The patterns each class uses sit just below; change a
+ * pattern and its line here together.
+ */
+export const COMPUTER_ONLY = {
+  secret: { reason: 'it involves a password or key', summary: 'anything that shows or uses a password, key or token' },
+  long: { reason: "it's too long to show you in full", summary: `a step too long to show whole in a text (over ${PREVIEW_LIMIT} characters, or already cut short)` },
+  tool: { reason: "the step's name can't be read", summary: 'a step whose name cannot be read' },
+  money: { reason: 'it may move money', summary: 'anything that may move money' },
+  command: { reason: "the command can't be read", summary: 'a command that cannot be read' },
+  keys: { reason: 'it handles passwords or keys', summary: 'commands that handle passwords or keys: security, op, ssh-add, ssh-keygen, gpg, gh auth, git credential' },
+  setup: { reason: "it changes Leo's rules or the Mini's setup", summary: "changes to Leo's rules or the Mini's setup: Claude or Codex settings, the texting folders, the allowed-number list, Leo's skills, the vault's root files, login items, shell start-up files, crontab, sudo" },
+  script: { reason: 'it runs a program that can change files without showing what', summary: 'running a script or installer: python, node, bash, sh, zsh, osascript, eval, source, npm, npx, pip, uv, brew, make, xargs and the like, or a here-document (<<)' },
+  push: { reason: "it isn't a plain push of a work branch", summary: 'any git push other than exactly "git push origin <work branch>" (with or without -u), and never to main or master' },
+  merge: { reason: 'it merges or deletes a branch', summary: 'merging a pull request or branch, or deleting a branch' },
+} as const
+
+/** The computer-only list in plain words, one line each, for Leo's instructions. */
+export function computerOnlyList(): string {
+  return Object.values(COMPUTER_ONLY).map((c) => `  - ${c.summary}`).join('\n')
+}
+
 // Looks like a password, key or token. TWIN: the same patterns live in Scott's
 // transcript keeper, Claude Tasks/leo-transcripts/tooling/export_texting_transcripts.py
 // (SECRET). Change both together. A request matching this is never texted in detail.
@@ -134,28 +159,19 @@ export type Decision =
 export function decide(toolName: string, description: string, inputPreview: string): Decision {
   const preview = inputPreview || ''
   const all = `${toolName}\n${description || ''}\n${preview}`
-  if (SECRET_RE.test(all) || REDACTED_RE.test(all)) return { relay: false, reason: 'it may involve a key or password', hideDetail: true }
-  if (all.includes('⋯') || /code points elided|\(value unserializable\)/.test(all) || preview.length > PREVIEW_LIMIT) {
-    return { relay: false, reason: 'it is too long to show you in full', hideDetail: false }
-  }
-  if (!/^[\w:.-]+$/.test(toolName)) return { relay: false, reason: 'the tool name is not readable', hideDetail: false }
-  if (MONEY_RE.test(toolName)) return { relay: false, reason: 'it may move money', hideDetail: false }
+  const no = (c: keyof typeof COMPUTER_ONLY, hideDetail = false): Decision => ({ relay: false, reason: COMPUTER_ONLY[c].reason, hideDetail })
+  if (SECRET_RE.test(all) || REDACTED_RE.test(all)) return no('secret', true)
+  if (all.includes('⋯') || /code points elided|\(value unserializable\)/.test(all) || preview.length > PREVIEW_LIMIT) return no('long')
+  if (!/^[\w:.-]+$/.test(toolName)) return no('tool')
+  if (MONEY_RE.test(toolName)) return no('money')
   const command = toolName === 'Bash' ? commandFromPreview(preview) : null
-  if (toolName === 'Bash' && command === null) {
-    return { relay: false, reason: 'the command is not readable', hideDetail: false }
-  }
-  if (command !== null && CREDENTIAL_CMD_RE.test(command)) {
-    return { relay: false, reason: 'it handles keys or passwords', hideDetail: true }
-  }
-  if (SETUP_RE.test(`${description || ''}\n${preview}`)) {
-    return { relay: false, reason: "it touches Leo's rules or the Mac's setup", hideDetail: false }
-  }
+  if (toolName === 'Bash' && command === null) return no('command')
+  if (command !== null && CREDENTIAL_CMD_RE.test(command)) return no('keys', true)
+  if (SETUP_RE.test(`${description || ''}\n${preview}`)) return no('setup')
   if (command !== null) {
-    if (SCRIPT_RE.test(command)) return { relay: false, reason: 'it runs a script, which can change files unseen', hideDetail: false }
-    if (GIT_PUSH_RE.test(command) && !isRelayableBranchPush(command)) {
-      return { relay: false, reason: 'it is not a plain push of a work branch', hideDetail: false }
-    }
-    if (GIT_REVIEW_SKIP_RE.test(command)) return { relay: false, reason: 'it merges or deletes a branch', hideDetail: false }
+    if (SCRIPT_RE.test(command)) return no('script')
+    if (GIT_PUSH_RE.test(command) && !isRelayableBranchPush(command)) return no('push')
+    if (GIT_REVIEW_SKIP_RE.test(command)) return no('merge')
   }
   return { relay: true, detail: command !== null ? command : preview }
 }
@@ -174,26 +190,127 @@ export function senderMayApprove(explicitSender: string, allowFrom: string[]): b
   return !!explicitSender && allowFrom.includes(explicitSender)
 }
 
-/** Open relayed requests. An id is usable once and expires. */
-export class PendingRequests {
-  private open = new Map<string, number>()
-  constructor(private ttlMs = 30 * 60 * 1000, private now: () => number = Date.now) {}
+/** How long an approval box waits for Scott before the add-on says no (Scott, 2026-12-09: 15 minutes). */
+export const APPROVAL_TIMEOUT_MS = 15 * 60 * 1000
 
-  add(requestId: string): void {
-    this.open.set(requestId, this.now())
+/** "15 minutes"; short test timeouts read in seconds. */
+export function timeoutLabel(ms: number): string {
+  if (ms >= 60_000) {
+    const m = Math.round(ms / 60_000)
+    return `${m} minute${m === 1 ? '' : 's'}`
+  }
+  const s = Math.max(1, Math.round(ms / 1000))
+  return `${s} second${s === 1 ? '' : 's'}`
+}
+
+/** 'text': Scott can answer by text. 'mini': only at the Mini. */
+export type Kind = 'text' | 'mini'
+
+export interface OpenRequest {
+  code: string
+  what: string
+  kind: Kind
+  /** The request text reached Scott; only then can his code count. */
+  texted: boolean
+  at: number
+  /** One-way hash of the step, to recognise a retry; null for key or password steps. */
+  fingerprint: string | null
+  /** The missed step this is a retry of, if any. */
+  missedN?: number
+  /** Scott has had the "Leo is waiting" reminder for this one. */
+  reminded: boolean
+  /**
+   * Leo has used one of this add-on's tools since the request came in, which he
+   * cannot do while a box holds him, so it was probably answered at the Mini.
+   * Claude Code does not tell the add-on (channels reference). A guess: it only
+   * chooses what the reminder speaks of; the automatic no still goes.
+   */
+  guessedClosed: boolean
+}
+
+/**
+ * Every approval request Claude Code passed to the add-on, until Scott answers
+ * it by text or the time limit runs out. Every request is here, texted or
+ * Mini-only, so the automatic no reaches each one (Stevie, 795739dc8ef8, 3).
+ */
+export class Requests {
+  private open = new Map<string, OpenRequest>()
+  private timedOut = new Map<string, { what: string; logged: boolean }>()
+  constructor(public timeoutMs = APPROVAL_TIMEOUT_MS, private now: () => number = Date.now) {}
+
+  add(r: { code: string; what: string; kind: Kind; fingerprint: string | null; missedN?: number }): OpenRequest {
+    const entry: OpenRequest = { ...r, texted: false, at: this.now(), reminded: false, guessedClosed: false }
+    this.open.set(r.code, entry)
+    return entry
   }
 
-  /** Returns true and closes the request if it was open and not expired. */
-  take(requestId: string): boolean {
-    const at = this.open.get(requestId)
-    if (at === undefined) return false
-    this.open.delete(requestId)
-    return this.now() - at <= this.ttlMs
+  /** Scott's code: closes and returns the request if he can answer it by text. Once only. */
+  take(code: string): OpenRequest | null {
+    const r = this.open.get(code)
+    if (!r || r.kind !== 'text' || !r.texted) return null
+    if (this.now() - r.at >= this.timeoutMs) return null
+    this.open.delete(code)
+    return r
+  }
+
+  /** The newest request still believed open, for the reminder and the wrong-code reply. */
+  newest(): OpenRequest | null {
+    let best: OpenRequest | null = null
+    for (const r of this.open.values()) {
+      // A text request whose text never went out has a code Scott cannot use.
+      if (r.guessedClosed || (r.kind === 'text' && !r.texted)) continue
+      if (!best || r.at >= best.at) best = r
+    }
+    return best
+  }
+
+  /** Leo used one of the add-on's tools: mark what was open as probably answered. Returns those newly marked. */
+  noteActivity(): OpenRequest[] {
+    const marked: OpenRequest[] = []
+    for (const r of this.open.values()) {
+      if (!r.guessedClosed) { r.guessedClosed = true; marked.push(r) }
+    }
+    return marked
+  }
+
+  /** Removes and returns every request whose time is up, whatever is guessed about it. */
+  due(): OpenRequest[] {
+    const out: OpenRequest[] = []
+    for (const r of this.open.values()) if (this.now() - r.at >= this.timeoutMs) out.push(r)
+    for (const r of out) {
+      this.open.delete(r.code)
+      this.timedOut.set(r.code, { what: r.what, logged: !r.guessedClosed })
+      if (this.timedOut.size > 100) this.timedOut.delete(this.timedOut.keys().next().value as string)
+    }
+    return out
+  }
+
+  /** A code the time limit already closed, for the "too late" reply. */
+  timedOutInfo(code: string): { what: string; logged: boolean } | null {
+    return this.timedOut.get(code) ?? null
   }
 
   get size(): number {
     return this.open.size
   }
+}
+
+/** One-way hash of a step, to recognise a retry. None for key or password steps (Stevie, 95c6ab37e05a, 4). */
+export function fingerprint(toolName: string, inputPreview: string, hide: boolean): string | null {
+  if (hide) return null
+  return createHash('sha256').update(`${toolName}\u0000${inputPreview || ''}`).digest('hex')
+}
+
+/** "drop 2" or "drop all" from Scott: clear a missed step. Read by the add-on, never by Leo. */
+export function parseDrop(text: string): number | 'all' | null {
+  const m = /^\s*drop\s+(all|\d{1,3})\s*[.!]?\s*$/i.exec(text || '')
+  if (!m) return null
+  return m[1].toLowerCase() === 'all' ? 'all' : parseInt(m[1], 10)
+}
+
+/** A plain yes or no with no code. */
+export function isBareYesNo(text: string): boolean {
+  return /^\s*(y|yes|n|no)\s*[.!]?\s*$/i.test(text || '')
 }
 
 function clip(text: string, max: number): string {
@@ -205,26 +322,114 @@ function clip(text: string, max: number): string {
   return `${t.slice(0, head)} [...] ${t.slice(t.length - tail)}`
 }
 
-/**
- * The text sent for a request that may be answered by text. The detail is
- * sent whole: decide() refuses anything over PREVIEW_LIMIT, so nothing here is cut.
- */
-export function formatRelayText(requestId: string, toolName: string, description: string, detail: string): string {
-  return (
-    `Leo needs your OK on the Mini.\n` +
-    `What: ${clip(description, 300)}\n` +
-    `Tool: ${clip(toolName, 80)}\n` +
-    `Details: ${detail}\n\n` +
-    `Reply "yes ${requestId}" to allow or "no ${requestId}" to refuse. ` +
-    `The box on the Mini works too.`
-  )
+/** Ends a phrase with a full stop unless it already has one. */
+function s(text: string): string {
+  return /[.!?]$/.test(text) ? text : `${text}.`
 }
 
-/** The text sent for a request that can only be answered at the computer. */
-export function formatComputerOnlyText(toolName: string, description: string, reason: string, hideDetail: boolean): string {
-  const what = hideDetail ? clip(toolName, 60) : `${clip(toolName, 60)}: ${clip(description, 200)}`
+/**
+ * One plain line saying what Leo wants to do. A key or password step is never
+ * described; a bare "Run shell command" shows the command instead.
+ */
+export function whatLine(toolName: string, description: string, command: string | null, hide: boolean): string {
+  if (hide) return 'a step involving a password or key'
+  const d = (description || '').trim()
+  if (d && d !== 'Run shell command') return clip(d, 200)
+  if (command) return `run "${clip(command, 140)}"`
+  return clip(toolName, 80)
+}
+
+// --- Every text the add-on sends Scott, in plain words (Scott, 2026-12-09:
+// "a human thing like 'the code doesn't match, try again'").
+
+const goAhead = (code: string) => `To go ahead, reply yes ${code}. To stop it, reply no ${code}.`
+
+/**
+ * The step's real name in plain words: "mcp__x__outlook_send_mail" reads
+ * "outlook send mail". Leo's description is his own summary; this is what runs.
+ */
+export function stepName(toolName: string): string {
+  const last = toolName.startsWith('mcp__') ? toolName.split('__').pop() || toolName : toolName
+  return clip(last.replace(/[_-]+/g, ' ').trim(), 80)
+}
+
+/**
+ * Asking. The detail is sent whole: decide() refuses anything over
+ * PREVIEW_LIMIT, so nothing here is cut. A shell command is its own detail,
+ * so it gets no "Step" line.
+ */
+export function formatRelayText(code: string, what: string, toolName: string, detail: string): string {
+  const step = toolName === 'Bash' ? '' : `Step: ${stepName(toolName)}\n`
+  return `Leo needs your OK: ${s(what)}\n${step}Details: ${detail}\n\n${goAhead(code)}`
+}
+
+/** A step only Scott at the Mini can approve. Never carries the code. */
+export function formatComputerOnlyText(what: string, reason: string): string {
+  return `Leo needs you at the Mini for this one: ${s(what)} It can't be approved by text because ${reason}.`
+}
+
+/** "Got it" means the answer was passed on; Claude Code confirms nothing back. */
+export function formatYes(what: string): string {
+  return `Got it. Your yes is with Leo: ${s(what)}`
+}
+
+export function formatNo(what: string): string {
+  return `Got it. Leo won't do it: ${s(what)}`
+}
+
+type Waiting = Pick<OpenRequest, 'code' | 'what' | 'kind'> | null
+
+export function formatWrongCode(open: Waiting): string {
+  if (!open) return "That code doesn't match anything Leo is waiting on, so nothing changed."
+  if (open.kind === 'mini') return `That code doesn't match. Leo is waiting on you at the Mini for: ${s(open.what)}`
+  return `That code doesn't match. Leo is still waiting on: ${s(open.what)} ${goAhead(open.code)}`
+}
+
+/** A plain yes or no with no code while Leo waits. */
+export function formatNeedsCode(open: NonNullable<Waiting>): string {
+  if (open.kind === 'mini') return `Leo is waiting on you at the Mini for: ${s(open.what)} That one can't be answered by text.`
+  return `Which one? Leo is waiting on: ${s(open.what)} ${goAhead(open.code)}`
+}
+
+/** The first other text from Scott while Leo waits. */
+export function formatWaiting(open: NonNullable<Waiting>): string {
+  if (open.kind === 'mini') {
+    return `Leo is waiting on you at the Mini before he reads this: ${s(open.what)} Your message reaches him right after.`
+  }
+  return `Leo is waiting for your OK before he reads this: ${s(open.what)} Reply yes ${open.code} or no ${open.code}. Your message reaches him right after.`
+}
+
+export function formatAutoNo(what: string, limit: string): string {
+  return `No answer in ${limit}, so Leo held off: ${s(what)} He'll ask you again next time you text.`
+}
+
+export function formatTooLate(what: string, limit: string, logged: boolean): string {
+  if (!logged) return `That one is already closed, so nothing changed: ${s(what)}`
+  return `Too late for that one. After ${limit} with no answer, Leo held off: ${s(what)} He'll ask you again now.`
+}
+
+export function formatDropped(what: string): string {
+  return `Got it. Dropped: ${s(what)}`
+}
+
+export function formatDroppedAll(count: number): string {
+  if (count === 0) return 'There are no missed steps to drop.'
+  return `Got it. Dropped ${count === 1 ? 'the 1 missed step' : `all ${count} missed steps`}.`
+}
+
+export function formatNoSuchMissed(n: number): string {
+  return `There's no open missed step number ${n}, so nothing changed.`
+}
+
+/** The note the add-on gives Leo, as sender "system", when Scott is back. */
+export function missedNoteForLeo(entries: { n: number; what: string; kind: Kind }[], limit: string): string {
+  const lines = entries.map((e) =>
+    `${e.n}. ${s(e.what)} ${e.kind === 'text' ? '(can be approved by text)' : '(needs Scott at the Mini)'}`)
   return (
-    `Leo is stopped at an approval box on the Mini (${what}). ` +
-    `This one can only be answered there, not by text, because ${reason}.`
+    `While Scott was away, these steps were refused because he didn't answer within ${limit}:\n` +
+    `${lines.join('\n')}\n\n` +
+    `Before anything else, tell Scott in one text what was held off. Try again each one that can be approved ` +
+    `by text and is still wanted for the job in hand; that asks him afresh with a new code. For the others, ask ` +
+    `him whether to drop them: he replies "drop <number>". One that needs him at the Mini cannot be approved by text.`
   )
 }
