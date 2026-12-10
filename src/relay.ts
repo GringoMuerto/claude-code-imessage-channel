@@ -68,12 +68,101 @@ export function isRelayableBranchPush(command: string): boolean {
   return true
 }
 
-/** The relay list. One entry for now: a plain branch push run through Bash. */
+// --- What may be answered by text (widened 2026-12-09, Scott: approvals in the
+// texting session are to "get routed to me via text"). Every approval box is
+// relayed EXCEPT the computer-only classes below. Checked in this order; the
+// first match wins; anything unrecognised in a dangerous class fails closed.
+
+/** Longest preview texted whole. Over it, nothing is texted (Stevie, 954f32874cf9, 3). */
+export const PREVIEW_LIMIT = 1500
+
+// Looks like a password, key or token. TWIN: the same patterns live in Scott's
+// transcript keeper, Claude Tasks/leo-transcripts/tooling/export_texting_transcripts.py
+// (SECRET). Change both together. A request matching this is never texted in detail.
+const SECRET_RE = new RegExp(
+  'linq_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}' +
+  '|gho_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY' +
+  '|(?:password|passwd|api[_-]?key|secret|token)\\\\?["\']?\\s*[:=]\\s*\\\\?["\'][^"\'\\s\\\\]{12,}',
+  'i',
+)
+
+// Claude Code blanks recognisable keys to "[REDACTED]" before relaying; a request
+// that held one still involves a key (Stevie, 959f2386ac55, 1).
+const REDACTED_RE = /\[REDACTED\]/i
+
+// A program name, typed alone or by its full location (/usr/bin/security,
+// .venv/bin/python): Stevie, 959f2386ac55, 2.
+const CMD_START = '(?:^|[\\s;&|(`])(?:[^\\s;&|(`]*/)?'
+
+// Commands that handle keys, passwords and codes.
+const CREDENTIAL_CMD_RE = new RegExp(
+  CMD_START + '(?:security|op|ssh-add|ssh-keygen|gpg|gh\\s+auth|git\\s+credential)(?:\\s|$)', 'i')
+
+// Changes to the setup: Claude Code's and Codex's settings, Linq's key folder,
+// the allowed-number list, the texting folders, Leo's skill files, the vault's
+// root files, login items and shell start-up files.
+const SETUP_RE = new RegExp(
+  [
+    '\\.claude\\b', '\\.codex\\b', '\\.linq\\b', 'access\\.json', 'settings(\\.local)?\\.json',
+    'config\\.toml', '\\.mcp\\.json', 'Launch(Agents|Daemons)', 'launchctl', 'linq-imessage',
+    'phrases\\.md', 'claude-skills', '\\b(CLAUDE|AGENTS|soul|identity|user|index)\\.md\\b',
+    '\\.zshrc', '\\.zprofile', '\\.bashrc', '\\.bash_profile', '\\.gitconfig', 'crontab', '\\bsudo\\b',
+  ].join('|'),
+  'i',
+)
+
+// Moving money. Nothing on the Mac does this today; listed so the rule holds.
+const MONEY_RE = /pay|purchase|checkout|transfer|refund|charge|invoice|stripe|venmo|zelle|wire|crypto|trade|order/i
+
+// A script opens files itself, so no file rule stops it (Stevie, 954f32874cf9, 1).
+// Package installers and build tools run the package's own setup code, so they
+// count as scripts too (Stevie, 959f2386ac55, 2).
+const SCRIPT_RE = new RegExp(
+  CMD_START + '(?:python[0-9.]*|node|deno|bun|ruby|perl|php|osascript|bash|sh|zsh|eval|source|npx|npm' +
+  '|xargs|pip[0-9.]*|uv|uvx|pipx|make|brew)(?:\\s|$)|<<', 'i')
+
+// Skipping Scott's pull-request review: any push but a plain branch push,
+// merges, and deleting branches.
+const GIT_PUSH_RE = /\bgit\b[^;&|\n]*\bpush\b/i
+const GIT_REVIEW_SKIP_RE = /\bgh\s+pr\s+merge\b|\bgh\s+api\b[^;&|\n]*merge|\bgit\b[^;&|\n]*\bmerge\b|\bgit\b[^;&|\n]*\bbranch\b[^;&|\n]*\s(-d|-D|--delete)\b/i
+
+export type Decision =
+  | { relay: true; detail: string }
+  | { relay: false; reason: string; hideDetail: boolean }
+
+/** Decide whether an approval box may be answered by text, and what to show. */
+export function decide(toolName: string, description: string, inputPreview: string): Decision {
+  const preview = inputPreview || ''
+  const all = `${toolName}\n${description || ''}\n${preview}`
+  if (SECRET_RE.test(all) || REDACTED_RE.test(all)) return { relay: false, reason: 'it may involve a key or password', hideDetail: true }
+  if (all.includes('⋯') || /code points elided|\(value unserializable\)/.test(all) || preview.length > PREVIEW_LIMIT) {
+    return { relay: false, reason: 'it is too long to show you in full', hideDetail: false }
+  }
+  if (!/^[\w:.-]+$/.test(toolName)) return { relay: false, reason: 'the tool name is not readable', hideDetail: false }
+  if (MONEY_RE.test(toolName)) return { relay: false, reason: 'it may move money', hideDetail: false }
+  const command = toolName === 'Bash' ? commandFromPreview(preview) : null
+  if (toolName === 'Bash' && command === null) {
+    return { relay: false, reason: 'the command is not readable', hideDetail: false }
+  }
+  if (command !== null && CREDENTIAL_CMD_RE.test(command)) {
+    return { relay: false, reason: 'it handles keys or passwords', hideDetail: true }
+  }
+  if (SETUP_RE.test(`${description || ''}\n${preview}`)) {
+    return { relay: false, reason: "it touches Leo's rules or the Mac's setup", hideDetail: false }
+  }
+  if (command !== null) {
+    if (SCRIPT_RE.test(command)) return { relay: false, reason: 'it runs a script, which can change files unseen', hideDetail: false }
+    if (GIT_PUSH_RE.test(command) && !isRelayableBranchPush(command)) {
+      return { relay: false, reason: 'it is not a plain push of a work branch', hideDetail: false }
+    }
+    if (GIT_REVIEW_SKIP_RE.test(command)) return { relay: false, reason: 'it merges or deletes a branch', hideDetail: false }
+  }
+  return { relay: true, detail: command !== null ? command : preview }
+}
+
+/** Kept for the branch-push tests: true when decide() would relay. */
 export function isRelayable(toolName: string, inputPreview: string): boolean {
-  if (toolName !== 'Bash') return false
-  const command = commandFromPreview(inputPreview)
-  if (command === null) return false
-  return isRelayableBranchPush(command)
+  return decide(toolName, '', inputPreview).relay
 }
 
 /**
@@ -116,21 +205,26 @@ function clip(text: string, max: number): string {
   return `${t.slice(0, head)} [...] ${t.slice(t.length - tail)}`
 }
 
-/** The text sent for a request that may be answered by text. */
-export function formatRelayText(requestId: string, description: string, command: string): string {
+/**
+ * The text sent for a request that may be answered by text. The detail is
+ * sent whole: decide() refuses anything over PREVIEW_LIMIT, so nothing here is cut.
+ */
+export function formatRelayText(requestId: string, toolName: string, description: string, detail: string): string {
   return (
-    `Leo is waiting for your OK to push to GitHub.\n` +
-    `What: ${clip(description, 200)}\n` +
-    `Command: ${clip(command, 1000)}\n\n` +
+    `Leo needs your OK on the Mini.\n` +
+    `What: ${clip(description, 300)}\n` +
+    `Tool: ${clip(toolName, 80)}\n` +
+    `Details: ${detail}\n\n` +
     `Reply "yes ${requestId}" to allow or "no ${requestId}" to refuse. ` +
-    `The box on the computer works too.`
+    `The box on the Mini works too.`
   )
 }
 
 /** The text sent for a request that can only be answered at the computer. */
-export function formatComputerOnlyText(toolName: string, description: string): string {
+export function formatComputerOnlyText(toolName: string, description: string, reason: string, hideDetail: boolean): string {
+  const what = hideDetail ? clip(toolName, 60) : `${clip(toolName, 60)}: ${clip(description, 200)}`
   return (
-    `Leo is stopped at an approval box on the computer (${clip(toolName, 60)}: ${clip(description, 200)}). ` +
-    `This one can only be answered there, not by text.`
+    `Leo is stopped at an approval box on the Mini (${what}). ` +
+    `This one can only be answered there, not by text, because ${reason}.`
   )
 }

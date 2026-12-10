@@ -182,12 +182,22 @@ test('permission relay, end to end', async (t) => {
     assert.equal(verdicts().length, 2)
 
     await ask('ghijk', 'Bash', { command: 'git push origin main' })
-    await ask('hijkm', 'mcp__claude_ai_Microsoft_365__outlook_send_mail', { to: 'x@example.com' })
+    await ask('hijkm', 'Bash', { command: 'gh auth status' })
     await sleep(800)
     assert.ok(!posts.some((p) => p.includes('ghijk') || p.includes('hijkm')))
+    assert.ok(!posts.some((p) => p.includes('gh auth status')), 'a key-related command is not texted')
     incoming('yes ghijk', SCOTT)
     await sleep(1200)
     assert.equal(verdicts().length, 2)
+  })
+
+  await t.test('an ordinary approval, such as sending an email, is texted and answered by text', async () => {
+    await ask('jkmnp', 'mcp__claude_ai_Microsoft_365__outlook_send_mail', { to: 'x@example.com', subject: 'Hello' })
+    assert.ok(await waitFor(() => posts.some((p) => p.includes('yes jkmnp'))), log)
+    assert.ok(posts.some((p) => p.includes('outlook_send_mail')))
+    incoming('yes jkmnp', SCOTT)
+    assert.ok(await waitFor(() => verdicts().length === 3), log)
+    assert.deepEqual(verdicts()[2].params, { request_id: 'jkmnp', behavior: 'allow' })
   })
 
   await t.test('the approval text never goes to a group chat or a looser-listed sender', async () => {

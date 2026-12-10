@@ -25,10 +25,9 @@ import path from 'node:path'
 import { z } from 'zod'
 import {
   PendingRequests,
-  commandFromPreview,
+  decide,
   formatComputerOnlyText,
   formatRelayText,
-  isRelayable,
   parseVerdict,
   senderMayApprove,
 } from './relay.js'
@@ -515,16 +514,16 @@ const PermissionRequestSchema = z.object({
 
 mcp.setNotificationHandler(PermissionRequestSchema, async ({ params }) => {
   const { request_id, tool_name, description, input_preview } = params
-  if (isRelayable(tool_name, input_preview)) {
-    const command = commandFromPreview(input_preview) || ''
+  const d = decide(tool_name, description, input_preview)
+  if (d.relay) {
     // Remember the id only if the text actually went out.
-    if (await textApprover(formatRelayText(request_id, description, command))) {
+    if (await textApprover(formatRelayText(request_id, tool_name, description, d.detail))) {
       pendingRequests.add(request_id)
       console.error(`[imessage] relay: request ${request_id} texted for approval`)
     }
   } else {
-    await textApprover(formatComputerOnlyText(tool_name, description))
-    console.error(`[imessage] relay: ${tool_name} request not on the relay list; computer only`)
+    await textApprover(formatComputerOnlyText(tool_name, description, d.reason, d.hideDetail))
+    console.error(`[imessage] relay: ${tool_name} request computer only (${d.reason})`)
   }
 })
 
