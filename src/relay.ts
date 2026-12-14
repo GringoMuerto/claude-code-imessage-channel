@@ -69,6 +69,53 @@ export function isRelayableBranchPush(command: string): boolean {
   return true
 }
 
+// --- Build steps in Scott's skills repository, answerable by text (Scott,
+// 2026-12-14: "nothing stops you from getting to do what you need to do ...
+// Everything is pushed to me via text for approval"). Before this, any command
+// naming claude-skills was Mini-only, so no change to an agent could be finished
+// by text. Defined by what is allowed: the whole command must be exactly one of
+// these shapes, run from the repository by an exact cd. Anything else that names
+// the repository still stays at the Mini. Scott sees the whole command.
+const SKILLS_REPO_CD = String.raw`cd (?:~|/Users/gringomuerto)/git-repos/claude-skills && `
+const REPO_FILE = String.raw`plugins/[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)*`
+const BUILD_STEPS: { re: RegExp; summary: string }[] = [
+  {
+    re: new RegExp('^' + SKILLS_REPO_CD + String.raw`(git push(?: -u)? origin [A-Za-z0-9][A-Za-z0-9._/-]*)$`),
+    summary: 'a plain push of one work branch of the skills repository: cd ~/git-repos/claude-skills && git push [-u] origin <work branch>',
+  },
+  {
+    // Named one by one, so a check Leo has just written waits for Scott at the Mini
+    // (Stevie, 46242d17b812, finding 1). A new guard test joins this list by a reviewed change.
+    re: new RegExp('^' + SKILLS_REPO_CD + String.raw`python3 -B plugins/athlete-agency/hooks/test_guard_(?:portia|sloane)\.py$`),
+    summary: "an existing agent guard's tests: cd ~/git-repos/claude-skills && python3 -B plugins/athlete-agency/hooks/test_guard_portia.py (or test_guard_sloane.py)",
+  },
+  {
+    re: new RegExp('^' + SKILLS_REPO_CD + String.raw`python3 -B plugins/scott-agents/skills/agent-creator/scripts/validate_skill\.py ` + REPO_FILE + String.raw`/SKILL\.md(?: --chat-mirror)?$`),
+    summary: "agent-creator's validator on one skill: cd ~/git-repos/claude-skills && python3 -B plugins/scott-agents/skills/agent-creator/scripts/validate_skill.py plugins/<...>/SKILL.md [--chat-mirror]",
+  },
+  {
+    re: new RegExp('^' + SKILLS_REPO_CD + String.raw`python3 \.github/scripts/build_leo\.py(?: \. --check)?$`),
+    summary: "rebuilding Leo's copies from his master text: cd ~/git-repos/claude-skills && python3 .github/scripts/build_leo.py [. --check]",
+  },
+]
+
+/** True only for a build step above, written exactly; a push also passes the branch-push rules. */
+export function isTextableBuildStep(command: string): boolean {
+  const cmd = command.trim()
+  if (cmd.includes('⋯') || cmd.includes('..')) return false
+  for (const [i, step] of BUILD_STEPS.entries()) {
+    const m = step.re.exec(cmd)
+    if (!m) continue
+    return i === 0 ? isRelayableBranchPush(m[1]) : true
+  }
+  return false
+}
+
+/** The build steps in plain words, one line each, for Leo's instructions. */
+export function textableBuildList(): string {
+  return BUILD_STEPS.map((b) => `  - ${b.summary}`).join('\n')
+}
+
 // --- What may be answered by text (widened 2026-12-09, Scott: approvals in the
 // texting session are to "get routed to me via text"). Every approval box is
 // relayed EXCEPT the computer-only classes below. Checked in this order; the
@@ -167,6 +214,9 @@ export function decide(toolName: string, description: string, inputPreview: stri
   const command = toolName === 'Bash' ? commandFromPreview(preview) : null
   if (toolName === 'Bash' && command === null) return no('command')
   if (command !== null && CREDENTIAL_CMD_RE.test(command)) return no('keys', true)
+  // The build steps come before the setup, script and push rules, which would
+  // otherwise keep them at the Mini; after the key, length and money rules, which still hold.
+  if (command !== null && isTextableBuildStep(command)) return { relay: true, detail: command }
   if (SETUP_RE.test(`${description || ''}\n${preview}`)) return no('setup')
   if (command !== null) {
     if (SCRIPT_RE.test(command)) return no('script')

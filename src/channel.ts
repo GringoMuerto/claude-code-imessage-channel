@@ -29,6 +29,7 @@ import {
   commandFromPreview,
   computerOnlyList,
   decide,
+  textableBuildList,
   fingerprint,
   formatAutoNo,
   formatComputerOnlyText,
@@ -254,6 +255,8 @@ Approval boxes while you are texting (this add-on is Scott's copy):
 - Most approval boxes reach Scott by text with a five-letter code, and he answers yes or no from his phone. The box on the Mini works too.
 - These can never be approved by text and need Scott at the Mini:
 ${computerOnlyList()}
+- Except these build steps, which reach Scott by text with a code although they name the skills repository or run a script. Each must be written exactly so, as one command:
+${textableBuildList()}
 - A box nobody answers within ${approvalLimit} is refused automatically and noted. When Scott next texts, a note from sender "system" (event_type "missed_approvals") lists what was refused. Follow it.`,
   },
 )
