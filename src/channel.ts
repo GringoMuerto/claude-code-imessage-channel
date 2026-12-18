@@ -239,7 +239,7 @@ When you receive a message:
 - Read it and respond helpfully
 - Reply using the reply tool, passing the chat_id from the tag
 - Use the react tool to add tapback reactions (like, love, laugh, etc) when appropriate
-- For longer tasks, stream your progress: send a short initial message with reply (e.g. "On it..."), then call edit_message with the message_id to update it as you work. The message edits in-place on their phone.
+- For longer tasks, send a short first message, then send each update as a new message.
 - You can also send messages to new numbers using the send tool
 - Read receipts and typing indicators are sent automatically
 - If the channel event meta has an image_path attribute, Read that file — it is a photo the sender attached. Respond about what you see.
@@ -283,7 +283,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'edit_message',
-      description: 'Edit a previously sent message. Use this for streaming: send an initial short message with reply, then call edit_message to update it as you work. The message updates in-place on their phone (iOS 16+).',
+      description: 'Edit a previously sent message. Do not use this for progress updates; send each update as a new message.',
       inputSchema: {
         type: 'object' as const,
         properties: {
